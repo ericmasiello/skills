@@ -22,7 +22,7 @@ Stokowski has ever touched. JQL discovery is added on top for the opposite
 case -- a ticket carrying the label that Stokowski has never picked up -- but
 it cannot be the primary source: Jira's search index can omit a ticket the
 issue API still returns, which would silently drop exactly the stuck work this
-check exists to find. Every ticket read goes through `twg jira workitem get`,
+check exists to find. Every ticket read goes through `acli jira workitem view`,
 which hits the issue API.
 
 Archived tickets are the one case where search omission is the answer rather
@@ -31,13 +31,22 @@ the issue API looking like any other ticket. `fetch_archived_ticket_keys`
 therefore probes exact keys and confirms each miss with the transition list,
 because reporting an archived ticket as idle work (ERICRULEZ-230, 25 days old)
 sends the reader to close a ticket nobody can open.
+
+Transport (ported off twg's GraphQL commands, 2026-12): those are billed as
+Rovo credits, and this scan was the largest consumer in the org. Jira reads
+now go through `acli` (search, view, comments). What acli cannot return --
+the transition list -- comes from Jira REST, authenticated with the read-scoped
+OAuth token `twg env --exec` mints (the only twg command this script runs;
+it costs no credits). The script never writes to Jira.
 """
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import quote
@@ -66,6 +75,16 @@ STOK_PROJECTS = {
 }
 
 DASHBOARD = "https://stokowski-dashboard.prod.cobalt.vpsvc.com/task/native/{project}/{item}"
+
+# Jira REST through the api.atlassian.com gateway, for what acli cannot return.
+# The cloud id is vistaprint.atlassian.net's (GET
+# https://api.atlassian.com/oauth/token/accessible-resources re-derives it).
+JIRA_CLOUD_ID = "d0d09142-cff1-4724-ac8b-8f10f111b61e"
+JIRA_REST = f"https://api.atlassian.com/ex/jira/{JIRA_CLOUD_ID}/rest/api/3"
+JIRA_BROWSE = "https://vistaprint.atlassian.net/browse/{key}"
+
+# Parallel acli calls for the per-ticket reads; acli has no multi-key view.
+JIRA_CONCURRENCY = 10
 
 MR_URL_RE = re.compile(r"https://gitlab\.com/[^\s\)\]\"'<>]+/-/merge_requests/\d+")
 
@@ -196,6 +215,54 @@ def parse_json(text: str, label: str) -> Any:
         raise CommandError(f"{label} returned non-JSON: {text.strip()[:300]}") from exc
 
 
+def acli_json(args: list[str]) -> Any:
+    """Run `acli jira ... --json` and parse its single JSON document."""
+    return parse_json(sh(["acli", "jira", *args, "--json"]), f"acli jira {' '.join(args[:2])}")
+
+
+_rest_token: str | None = None
+
+
+def jira_rest_token() -> str:
+    """The read-scoped OAuth token for Jira REST GETs.
+
+    Taken from the environment when the scan already runs under
+    `twg env --exec`, otherwise minted once per scan the same way. `twg env`
+    only refreshes credentials; it is not a billed GraphQL call.
+    """
+    global _rest_token
+    if _rest_token is None:
+        token = os.environ.get("TWG_OAUTH_ACCESS_TOKEN", "").strip()
+        if not token:
+            out = sh(["twg", "env", "--exec", "--", "printenv", "TWG_OAUTH_ACCESS_TOKEN"])
+            lines = [line.strip() for line in out.splitlines() if line.strip()]
+            token = lines[-1] if lines else ""
+        if not token:
+            raise CommandError("twg env --exec minted no TWG_OAUTH_ACCESS_TOKEN")
+        _rest_token = token
+    return _rest_token
+
+
+def jira_rest_get(path: str) -> Any:
+    """GET a Jira REST v3 path. Reads only: the token is read-scoped."""
+    proc = subprocess.run(
+        [
+            "curl", "-sS", "--max-time", "60", "-w", "\n%{http_code}",
+            "-H", f"Authorization: Bearer {jira_rest_token()}",
+            "-H", "Accept: application/json",
+            f"{JIRA_REST}{path}",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        raise CommandError(f"Jira REST GET {path} failed: {proc.stderr.strip()[:300]}")
+    body, _, code = proc.stdout.rpartition("\n")
+    if not code.startswith("2"):
+        raise CommandError(f"Jira REST GET {path} returned HTTP {code}: {body.strip()[:300]}")
+    return parse_json(body, f"Jira REST GET {path}")
+
+
 def parse_ts(value: str | None) -> datetime | None:
     if not value:
         return None
@@ -215,36 +282,28 @@ def days_between(later: datetime, earlier: datetime | None) -> float | None:
     return round((later - earlier).total_seconds() / 86400, 2)
 
 
+def search_keys(jql: str) -> list[str]:
+    """Every key a JQL search returns, all pages.
+
+    `--fields` must name a real field: a bare `key` yields null rows. The key
+    itself always comes back.
+    """
+    rows = acli_json(["workitem", "search", "--jql", jql, "--paginate", "--fields", "status"])
+    return [row["key"] for row in rows or [] if isinstance(row, dict) and row.get("key")]
+
+
 def fetch_labeled_ticket_keys(boards: list[str]) -> tuple[list[str], bool]:
-    """Tickets carrying a scope label. May miss recently-touched issues (index lag)."""
+    """Tickets carrying a scope label. May miss recently-touched issues (index lag).
+
+    `--paginate` reads every page, so the result is never truncated; the flag
+    stays in the return shape for `scope.truncated`.
+    """
     jql = (
         f"project in ({', '.join(boards)}) "
         f"AND labels in ({', '.join(LABELS)}) "
         "AND statusCategory != Done ORDER BY updated DESC"
     )
-    raw = parse_json(
-        sh(
-            [
-                "twg",
-                "-o",
-                "json",
-                "--output-summary",
-                "none",
-                "jira",
-                "workitem",
-                "query",
-                "--jql",
-                jql,
-                "--fields",
-                "key",
-                "--first",
-                "200",
-            ]
-        ),
-        "jira workitem query",
-    )
-    issues = raw.get("data", {}).get("issues", [])
-    return [issue["key"] for issue in issues], len(issues) >= 200
+    return search_keys(jql), False
 
 
 def fetch_work_items(stok_project: str) -> tuple[list[dict[str, Any]], bool]:
@@ -258,59 +317,55 @@ def fetch_work_items(stok_project: str) -> tuple[list[dict[str, Any]], bool]:
     return items, len(items) >= 500
 
 
-def hydrate_tickets(
-    keys: list[str], errors: list[str], chunk: int = 40
-) -> dict[str, dict[str, Any]]:
-    """Read tickets from the issue API in batches, never from the search index."""
+def view_ticket(key: str) -> dict[str, Any]:
+    """One ticket from the issue API (`acli jira workitem view`: one object, not a list)."""
+    data = acli_json(
+        ["workitem", "view", key, "--fields", "summary,status,labels,created,updated"]
+    )
+    if not isinstance(data, dict) or not data.get("key"):
+        raise CommandError(f"acli jira workitem view {key} returned no issue")
+    return data
+
+
+def hydrate_tickets(keys: list[str], errors: list[str]) -> dict[str, dict[str, Any]]:
+    """Read tickets from the issue API, never from the search index.
+
+    acli views one key per call, so the calls run in parallel.
+    """
+
+    def read(key: str) -> tuple[str, dict[str, Any] | None, str | None]:
+        try:
+            return key, view_ticket(key), None
+        except (CommandError, OSError) as exc:
+            return key, None, str(exc)
+
     tickets: dict[str, dict[str, Any]] = {}
-    for start in range(0, len(keys), chunk):
-        batch = keys[start : start + chunk]
-        raw = parse_json(
-            sh(
-                [
-                    "twg",
-                    "-o",
-                    "json",
-                    "--output-summary",
-                    "none",
-                    "jira",
-                    "workitem",
-                    "get",
-                    *batch,
-                    "--fields",
-                    "key,summary,status,statusCategory,labels,created,updated,url",
-                    "--batch-concurrency",
-                    "10",
-                ]
-            ),
-            "jira workitem get",
-        )
-        for entry in raw.get("data", {}).get("items", []):
-            if not entry.get("ok"):
-                # One unreadable ticket must not sink the whole scan: record it,
-                # skip it, and let the non-empty `errors` array flag the gap.
-                errors.append(
-                    f"jira workitem get {entry.get('input')}: {str(entry.get('error'))[:200]}"
-                )
-                continue
-            data = entry["data"]
-            tickets[data["key"]] = {
-                "key": data["key"],
-                "summary": data.get("summary") or "",
-                "status": ((data.get("status") or {}).get("name")) or "unknown",
-                "status_category": (
-                    ((data.get("status") or {}).get("statusCategory") or {}).get("key")
-                    or (data.get("statusCategory") or {}).get("key")
-                    or ""
-                ),
-                "labels": data.get("labels") or [],
-                "created": data.get("created"),
-                "updated": data.get("updated"),
-                "url": data.get("url"),
-            }
+    with ThreadPoolExecutor(max_workers=JIRA_CONCURRENCY) as pool:
+        results = list(pool.map(read, keys))
+    if results and all(issue is None for _, issue, _ in results):
+        # Nothing readable is a broken transport, not a set of bad tickets.
+        raise CommandError(f"acli jira workitem view failed for every ticket: {results[0][2]}")
+    for key, issue, error in results:
+        if issue is None:
+            # One unreadable ticket must not sink the whole scan: record it,
+            # skip it, and let the non-empty `errors` array flag the gap.
+            errors.append(f"acli jira workitem view {key}: {(error or '')[:200]}")
+            continue
+        fields = issue.get("fields") or {}
+        status = fields.get("status") or {}
+        tickets[issue["key"]] = {
+            "key": issue["key"],
+            "summary": fields.get("summary") or "",
+            "status": status.get("name") or "unknown",
+            "status_category": (status.get("statusCategory") or {}).get("key") or "",
+            "labels": fields.get("labels") or [],
+            "created": fields.get("created"),
+            "updated": fields.get("updated"),
+            "url": JIRA_BROWSE.format(key=issue["key"]),
+        }
     missing = [key for key in keys if key not in tickets]
     if missing:
-        errors.append(f"jira workitem get returned no data for: {', '.join(missing)}")
+        errors.append(f"acli jira workitem view returned no data for: {', '.join(missing)}")
     return tickets
 
 
@@ -329,55 +384,17 @@ def searchable_ticket_keys(keys: list[str], chunk: int = ARCHIVE_PROBE_CHUNK) ->
     found: set[str] = set()
     for start in range(0, len(keys), chunk):
         batch = keys[start : start + chunk]
-        raw = parse_json(
-            sh(
-                [
-                    "twg",
-                    "-o",
-                    "json",
-                    "--output-summary",
-                    "none",
-                    "jira",
-                    "workitem",
-                    "query",
-                    "--jql",
-                    f"key in ({', '.join(batch)})",
-                    "--fields",
-                    "key",
-                    "--first",
-                    str(len(batch)),
-                ]
-            ),
-            "jira workitem query (archive probe)",
-        )
-        for issue in (raw.get("data") or {}).get("issues") or []:
-            key = issue.get("key")
-            if key:
-                found.add(key)
+        found.update(search_keys(f"key in ({', '.join(batch)})"))
     return found
 
 
 def ticket_is_archived(key: str) -> bool:
-    """An archived issue is read-only, so Jira offers it no transitions."""
-    raw = parse_json(
-        sh(
-            [
-                "twg",
-                "-o",
-                "json",
-                "--output-summary",
-                "none",
-                "jira",
-                "workitem",
-                "transitions",
-                "query",
-                "--id",
-                key,
-            ]
-        ),
-        f"jira workitem transitions {key}",
-    )
-    return not ((raw.get("data") or {}).get("transitions") or [])
+    """An archived issue is read-only, so Jira offers it no transitions.
+
+    acli has no transitions read, so this is the one Jira REST GET.
+    """
+    raw = jira_rest_get(f"/issue/{quote(key)}/transitions")
+    return not ((raw or {}).get("transitions") or [])
 
 
 def fetch_archived_ticket_keys(
@@ -668,31 +685,27 @@ def flatten_adf(body: Any) -> str:
 
 
 def fetch_jira_comments(key: str) -> list[dict[str, Any]]:
-    raw = parse_json(
-        sh(
-            [
-                "twg",
-                "-o",
-                "json",
-                "--output-summary",
-                "none",
-                "jira",
-                "workitem",
-                "comment",
-                "query",
-                "--issue-id",
-                key,
-                "--first",
-                "100",
-            ]
-        ),
-        f"jira comment query {key}",
-    )
-    data = raw.get("data")
-    if isinstance(data, dict):
-        data = data.get("comments") or data.get("items") or []
+    """Every comment on a ticket, with its timestamp and ADF body.
+
+    Read through the issue's `comment` field, not `acli jira workitem comment
+    list`: that command drops `created` and pre-flattens the body, and the plan
+    check cannot work without the timestamp. A thread longer than the field's
+    page is completed from the REST comment endpoint (a read).
+    """
+    issue = acli_json(["workitem", "view", key, "--fields", "comment"])
+    page = ((issue or {}).get("fields") or {}).get("comment") or {}
+    data = list(page.get("comments") or [])
+    total = page.get("total") or 0
+    while len(data) < total:
+        more = jira_rest_get(
+            f"/issue/{quote(key)}/comment?startAt={len(data)}&maxResults=100&orderBy=created"
+        )
+        batch = (more or {}).get("comments") or []
+        if not batch:
+            raise CommandError(f"{key}: read {len(data)} of {total} comments")
+        data.extend(batch)
     comments = []
-    for entry in data or []:
+    for entry in data:
         node = entry.get("node", entry)
         author = node.get("author")
         comments.append(
