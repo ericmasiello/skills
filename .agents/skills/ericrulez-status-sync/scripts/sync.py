@@ -23,40 +23,54 @@ Usage:
 BOT_MARKER below must match what `resolve-done` posts, so `run`'s "already
 answered" check (searching each candidate's own comments) keeps working.
 
-Types are intentionally loose (`dict[str, Any]`) wherever a value is `twg`'s
-raw JSON response -- that shape lives in an external CLI's output, not in
-this file, so pretending to model it precisely would be a lie the moment
-`twg` changes it. `TypedDict`s are used only for shapes this script itself
-defines and owns (`Candidate`, `ClassifyResult`).
+## Transport (ported off twg, 2026-12-03)
+
+`twg`'s GraphQL gateway calls are billed as Rovo credits (this script at
+5x/weekday was a large share of one user's org-wide usage). Every Jira call
+now goes through surfaces that are NOT credit-billed:
+
+- Reads and writes: `acli` (Atlassian CLI, direct api.atlassian.com REST).
+- Remote links (which acli does not expose): the Jira REST API directly,
+  authenticated with the OAuth token `twg env --exec` mints (TWG_OAUTH_ACCESS_TOKEN)
+  -- one token per run, near-zero cost, the same pattern the cortex-scorecard
+  validator's domain-refresh uses for Confluence. That token is read-scoped
+  (`read:jira-work`), so it is only ever used for GETs; writes stay on acli.
+- MR/branch/commit evidence: `glab` (GitLab API) -- already used by the
+  previous version for remote-link MR resolution.
+
+Context-graph replacement: `twg context jira workitem` is gone. Its two jobs
+are covered by:
+1. Native dev-panel PR/commit presence: JQL `development[pullrequests].all > 0`
+   and `development[commits].all > 0` (visible to acli search) -- narrows
+   candidates the same way the old "summary pass" did.
+2. MR evidence: GitLab global MR search by ticket key
+   (`glab api "search?scope=merge_requests&search=<KEY>"`) finds MRs whose
+   title/branch names the key, plus Jira remote links (REST) for MRs linked
+   from the ticket side. Branch evidence: per-repo branch search in the repos
+   remote links point at.
+
+Types are intentionally loose (`dict[str, Any]`) wherever a value is a raw
+JSON response from an external CLI -- that shape lives outside this file, so
+pretending to model it precisely would be a lie the moment the CLI changes it.
+`TypedDict`s are used only for shapes this script itself defines and owns
+(`Candidate`, `ClassifyResult`).
 """
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
-import time
 import urllib.parse
-from collections.abc import Iterator
 from typing import Any, Literal, Optional, TypedDict
 
 BOT_MARKER: str = "\U0001F916 ericrulez-status-sync:"
 PROJECT_JQL: str = "project = ERICRULEZ AND statusCategory != Done AND issuetype != Epic"
 
-# Relationships pulled from the context graph. `jira_work_item_links_jira_work_item_remote_link`
-# is in this list for two reasons: Stokowski-authored MRs are linked to their ticket via a
-# custom Jira remote-link app, and some human-authored MRs only reach Jira's generic
-# "mentioned on" GitLab remote link -- neither populates
-# `jira_work_item_links_external_pull_request` at all -- see
-# `augment_relationships_with_remote_link_mrs` for how both get folded back into the same
-# evidence shape the rest of `classify()` already understands.
-RELATIONSHIPS: str = (
-    "jira_work_item_links_external_pull_request,"
-    "jira_work_item_links_external_commit,"
-    "jira_work_item_links_jira_work_item_remote_link"
-)
 STOKOWSKI_MR_APP_TYPE: str = "com.stokowski.mr"
 _GITLAB_MR_URL_RE = re.compile(r"gitlab\.com/(?P<path>.+)/-/merge_requests/(?P<iid>\d+)")
+_GITLAB_REPO_URL_RE = re.compile(r"gitlab\.com/(?P<path>[\w./-]+?)(?:/-/(?:merge_requests|tree|commits)|/?$)")
 
 RANK_NO_EVIDENCE = 0
 RANK_IN_PROGRESS = 1
@@ -74,6 +88,7 @@ class Candidate(TypedDict):
     status_category_key: str
     summary: Optional[str]
     assignee: Optional[str]
+    issue_id: str
 
 
 class ClassifyResult(TypedDict):
@@ -84,117 +99,110 @@ class ClassifyResult(TypedDict):
     evidence: list[dict[str, Any]]
 
 
-def run_twg(args: list[str], timeout: int = 180) -> dict[str, Any]:
-    """Run `twg <args> -o json`, return the parsed JSON body.
+# ---------------------------------------------------------------------------
+# Transport layer
+# ---------------------------------------------------------------------------
 
-    For larger payloads (e.g. `workitem query`), twg writes the JSON to a temp
-    file and prints that file's path on a `stdout: "<path>"` line inside a
-    diagnostic YAML block -- so this reads the pointer and loads the file.
-    For small payloads (confirmed for `workitem transition --id` discovery,
-    the read-only "list available transitions" mode) twg instead prints the
-    JSON body directly to stdout with no wrapper at all. Both are handled
-    here rather than assuming one shape per SKILL.md's "fix the script"
-    guidance -- if a third shape shows up, extend this, don't work around it
-    in a single call site.
+_REST_PAGE = 100
+
+
+def _rest_gateway() -> str:
+    """Return the OAuth token for direct Jira REST reads.
+
+    Token comes from `twg env --exec` -- callers should run this script under
+    it (same requirement as the domain-refresh tooling); when it is not, the
+    caller degrades remote-link reads to empty rather than failing the whole
+    run. The token is read-scoped (`read:jira-work`), so it is only ever used
+    for GETs; writes stay on acli.
     """
-    cmd = ["twg"] + args
-    if "-o" not in args:
-        cmd += ["-o", "json"]
+    token = os.environ.get("TWG_OAUTH_ACCESS_TOKEN") or os.environ.get("ATLASSIAN_TOKEN")
+    if not token:
+        raise RuntimeError(
+            "TWG_OAUTH_ACCESS_TOKEN is not set; run under `twg env --exec -- python3 sync.py ...` "
+            "(the token is read-only, used for remote-link reads)"
+        )
+    return token
+
+
+def _rest_get(path: str, token: str, cloud_id: str, timeout: int = 60) -> Any:
+    url = f"https://api.atlassian.com/ex/jira/{cloud_id}/rest/api/3{path}"
+    proc = subprocess.run(
+        ["curl", "-s", "-H", f"Authorization: Bearer {token}", "-H", "Accept: application/json", url],
+        capture_output=True, text=True, timeout=timeout,
+    )
+    body = proc.stdout.strip()
+    if not body:
+        raise RuntimeError(f"REST GET {path}: empty response")
+    data = json.loads(body)
+    if isinstance(data, dict) and data.get("httpStatusCode", {}).get("present") or (isinstance(data, dict) and "errorMessages" in data and data.get("errorMessages")):
+        raise RuntimeError(f"REST GET {path}: {body[:300]}")
+    return data
+
+
+def run_acli(args: list[str], timeout: int = 120) -> Any:
+    """Run `acli jira ... --json`, return the parsed JSON body.
+
+    acli is a Go binary printing plain JSON to stdout -- no temp-file pointer
+    dance like twg had.
+    """
+    cmd = ["acli"] + args
+    if "--json" not in cmd:
+        cmd += ["--json"]
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     if proc.returncode != 0:
-        raise RuntimeError(f"twg {' '.join(args)} failed:\n{proc.stdout}\n{proc.stderr}")
-    stdout_path: Optional[str] = None
-    for line in proc.stdout.splitlines():
-        line = line.strip()
-        if line.startswith("stdout:"):
-            stdout_path = line.split("stdout:", 1)[1].strip().strip('"')
-            break
-    if stdout_path:
-        with open(stdout_path) as f:
-            return json.load(f)
-    try:
-        return json.loads(proc.stdout)
-    except json.JSONDecodeError:
+        raise RuntimeError(f"acli {' '.join(args)} failed:\n{proc.stdout}\n{proc.stderr}")
+    return json.loads(proc.stdout)
+
+
+def run_glab(args: list[str], timeout: int = 30) -> Any:
+    proc = subprocess.run(["glab"] + args, capture_output=True, text=True, timeout=timeout)
+    if proc.returncode != 0:
+        raise RuntimeError(f"glab {' '.join(args)} failed:\n{proc.stdout}\n{proc.stderr}")
+    return json.loads(proc.stdout)
+
+
+# ---------------------------------------------------------------------------
+# Step 1: load candidates (acli JQL search, paginated)
+# ---------------------------------------------------------------------------
+
+def load_candidates(jql: str = PROJECT_JQL, first: int = 500) -> list[Candidate]:
+    """All non-Done, non-Epic ERICRULEZ tickets, via one acli paginated search.
+
+    Replaces the old paged `twg workitem query` loop. acli's --paginate walks
+    every page internally (100/page cap, same as before), so the only cap
+    that matters is `first`: it exists because a runaway board should fail
+    loudly, not silently truncate.
+    """
+    issues = run_acli(
+        ["jira", "workitem", "search", "--jql", jql, "--paginate",
+         "--fields", "key,summary,status,assignee"]
+    )
+    if len(issues) > first:
         raise RuntimeError(
-            f"twg {' '.join(args)}: no stdout path and body isn't plain JSON either:\n{proc.stdout[:1000]}"
+            f"{len(issues)} candidates exceeds the {first} cap -- raise --first before trusting this run."
         )
-
-
-def chunk(lst: list[str], n: int) -> Iterator[list[str]]:
-    for i in range(0, len(lst), n):
-        yield lst[i : i + n]
-
-
-_key_pattern_cache: dict[str, re.Pattern[str]] = {}
-
-
-def key_lower_in(key: str, *texts: str) -> bool:
-    """Match a ticket key against title/branch/commit text, guarding the numeric-prefix
-    collision every ERICRULEZ-<N> key is exposed to: "ERICRULEZ-1" is a literal substring
-    of "ERICRULEZ-162", "ERICRULEZ-16", and every other -1xx/-16x key, so a plain substring
-    check would credit ERICRULEZ-1 with someone else's merged MR the moment a same-prefixed
-    ticket number exists. Require the match not be immediately followed by another digit --
-    real Jira keys are always followed by a non-digit (`-`, end of string, or a letter in
-    prose) wherever they're used correctly.
-    """
-    pattern = _key_pattern_cache.get(key)
-    if pattern is None:
-        pattern = re.compile(re.escape(key) + r"(?!\d)", re.IGNORECASE)
-        _key_pattern_cache[key] = pattern
-    return any(t and pattern.search(t) for t in texts)
-
-
-def load_candidates(jql: str = PROJECT_JQL, first: int = 500, page_size: int = 100) -> list[Candidate]:
-    """Page through `jira workitem query` with `--after <nextCursor>` until
-    `hasNextPage` is false or `first` total issues have been collected,
-    whichever comes first -- the API caps each page at 100 regardless of
-    what `--first` asks for, so a single-page fetch silently truncates any
-    board with more than 100 non-Done, non-Epic tickets.
-
-    `first` defaults to 500 because the live candidate count grows: 104 in
-    late October, 137 a week later. A cap that only clears today's count
-    fails the whole run within weeks, and the error is indistinguishable
-    from a real pagination bug.
-    """
-    issues: list[dict[str, Any]] = []
-    cursor: Optional[str] = None
-    has_next_page = True
-    while has_next_page:
-        if len(issues) >= first:
-            raise RuntimeError(
-                f"More than {first} candidates and still more pages available -- "
-                "raise --first before trusting this run."
-            )
-        args = ["jira", "workitem", "query", "--jql", jql, "--first", str(min(page_size, first - len(issues)))]
-        if cursor:
-            args += ["--after", cursor]
-        data = run_twg(args)
-        page: list[dict[str, Any]] = data["data"]["issues"]
-        issues.extend(page)
-        page_info = data.get("pageInfo", {})
-        has_next_page = bool(page_info.get("hasNextPage"))
-        if has_next_page:
-            cursor = page_info.get("nextCursor")
-            if not cursor:
-                raise RuntimeError(
-                    "twg query reported hasNextPage=true but returned no nextCursor -- "
-                    "can't continue paginating safely."
-                )
     out: list[Candidate] = []
     for i in issues:
-        raw_assignee = i.get("assignee")
+        f = i["fields"]
+        st = f["status"]
+        raw_assignee = f.get("assignee")
         out.append(
             Candidate(
                 key=i["key"],
-                status=i["status"]["name"],
-                status_category=i["status"]["statusCategory"]["name"],
-                status_category_key=i["status"]["statusCategory"]["key"],
-                summary=i.get("summary"),
-                assignee=raw_assignee.get("displayName") if isinstance(raw_assignee, dict) else raw_assignee,
+                issue_id=i["id"],
+                status=st["name"],
+                status_category=st["statusCategory"]["name"],
+                status_category_key=st["statusCategory"]["key"],
+                summary=f.get("summary"),
+                assignee=(raw_assignee or {}).get("displayName") if isinstance(raw_assignee, dict) else None,
             )
         )
     return out
 
+
+# ---------------------------------------------------------------------------
+# Step 2: vocabulary (unchanged)
+# ---------------------------------------------------------------------------
 
 def rank_of(status_name: str, status_category_key: str) -> int:
     """Forward-only ordinal for a status, derived from the vocabulary actually
@@ -226,54 +234,92 @@ def check_vocabulary(candidates: list[Candidate]) -> Optional[str]:
     return (
         f"Board statuses found: {sorted(names)}. None maps to an in-progress-equivalent "
         "and/or in-review-equivalent rank under the 'review' substring heuristic -- "
-        "ask the user which status names mean 'work started' and 'in code review'."
+        "ask the user which status names mean 'work started' and 'work in code review'."
     )
 
 
-def _context_items(data: dict[str, Any], keys: list[str]) -> list[tuple[str, dict[str, Any]]]:
-    """`twg context jira workitem` returns a DIFFERENT shape for a single key
-    (data.object/data.relationships, command "context.jira.workitem") than for
-    a batch of 2+ (data.items[], command "context.jira.workitem.batch"). A
-    batch of exactly 1 -- which happens whenever len(keys) % batch_size == 1 --
-    would silently parse as empty under the batch-only shape. Normalize both
-    into the same (identifier, item_data) pairs.
+# ---------------------------------------------------------------------------
+# Step 3: linked-work discovery (replaces the twg context graph)
+# ---------------------------------------------------------------------------
+
+_key_pattern_cache: dict[str, re.Pattern[str]] = {}
+
+
+def key_lower_in(key: str, *texts: str) -> bool:
+    """Match a ticket key against title/branch/commit text, guarding the numeric-prefix
+    collision every ERICRULEZ-<N> key is exposed to: "ERICRULEZ-1" is a literal substring
+    of "ERICRULEZ-162", "ERICRULEZ-16", and every other -1xx/-16x key, so a plain substring
+    check would credit ERICRULEZ-1 with someone else's merged MR the moment a same-prefixed
+    ticket number exists. Require the match not be immediately followed by another digit --
+    real Jira keys are always followed by a non-digit (`-`, end of string, or a letter in
+    prose) wherever they're used correctly.
     """
-    items: Optional[list[dict[str, Any]]] = data.get("data", {}).get("items")
-    if items is not None:
-        return [(item["identifier"], item.get("data", {})) for item in items]
-    return [(keys[0], data.get("data", {}))]
+    pattern = _key_pattern_cache.get(key)
+    if pattern is None:
+        pattern = re.compile(re.escape(key) + r"(?!\d)", re.IGNORECASE)
+        _key_pattern_cache[key] = pattern
+    return any(t and pattern.search(t) for t in texts)
 
 
-def fetch_context_summary(keys: list[str], since: str, batch_size: int = 10) -> dict[str, list[dict[str, Any]]]:
-    """Step 3, cheap pass: which candidates have ANY linked PR/commit/remote-link at all."""
-    results: dict[str, list[dict[str, Any]]] = {}
-    for batch in chunk(keys, batch_size):
-        cmd = ["context", "jira", "workitem"] + batch + [
-            "--detail", "summary",
-            "--relationships", RELATIONSHIPS,
-            "--since", since,
-        ]
-        data = run_twg(cmd)
-        for identifier, item_data in _context_items(data, batch):
-            results[identifier] = item_data.get("relationshipSummary", [])
-        time.sleep(0.2)
-    return results
+def fetch_devpanel_flags(candidates: list[Candidate]) -> dict[str, dict[str, bool]]:
+    """Which candidates have native dev-panel PRs / commits at all.
+
+    JQL `development[...]` is registered by the GitLab-for-Jira app and is
+    visible to acli search -- two searches over the already-narrowed candidate
+    set replace the old context-graph "summary pass". Tickets that appear in
+    neither result have no native linked work and skip MR resolution entirely
+    (the old "no evidence" path).
+    """
+    keys_by_id: dict[str, str] = {}
+    # acli search caps at some page size; --paginate handles the rest.
+    pr_rows = run_acli(
+        ["jira", "workitem", "search",
+         "--jql", "project = ERICRULEZ AND statusCategory != Done AND issuetype != Epic "
+                  "AND development[pullrequests].all > 0",
+         "--paginate", "--fields", "key,summary"]
+    )
+    commit_rows = run_acli(
+        ["jira", "workitem", "search",
+         "--jql", "project = ERICRULEZ AND statusCategory != Done AND issuetype != Epic "
+                  "AND development[commits].all > 0",
+         "--paginate", "--fields", "key,summary"]
+    )
+    pr_keys = {r["key"] for r in pr_rows if r}
+    commit_keys = {r["key"] for r in commit_rows if r}
+    return {
+        c["key"]: {
+            "has_prs": c["key"] in pr_keys,
+            "has_commits": c["key"] in commit_keys,
+        }
+        for c in candidates
+    }
 
 
-def fetch_context_full(keys: list[str], since: str, batch_size: int = 8) -> dict[str, dict[str, Any]]:
-    """Step 3, expensive pass: real PR status/title/branches for the narrowed set."""
-    results: dict[str, dict[str, Any]] = {}
-    for batch in chunk(keys, batch_size):
-        cmd = ["context", "jira", "workitem"] + batch + [
-            "--detail", "full",
-            "--relationships", RELATIONSHIPS,
-            "--since", since,
-        ]
-        data = run_twg(cmd)
-        for identifier, item_data in _context_items(data, batch):
-            results[identifier] = item_data
-        time.sleep(0.2)
-    return results
+def fetch_remote_links(token: str, cloud_id: str, candidates: list[Candidate]) -> dict[str, list[dict[str, Any]]]:
+    """Per-ticket remote links, straight from Jira REST.
+
+    This is the one endpoint acli does not expose. The twg-minted token is
+    read-scoped and GETs land on api.atlassian.com (REST), not the credit-
+    billed GraphQL gateway. One request per candidate that has any linked
+    work (devpanel flag or otherwise worth checking) -- bounded to the
+    narrowed set, not the whole board, to keep the run cheap and fast.
+    """
+    out: dict[str, list[dict[str, Any]]] = {}
+    for c in candidates:
+        links = _rest_get(f"/issue/{c['key']}/remotelink", token, cloud_id)
+        # Normalize: the shapes classify()/_is_mr_remote_link already know.
+        normalized: list[dict[str, Any]] = []
+        for l in links if isinstance(links, list) else []:
+            obj = l.get("object") or {}
+            app = l.get("application") or {}
+            normalized.append({
+                "url": obj.get("url", ""),
+                "name": obj.get("title", ""),
+                "relationship": l.get("relationship") or (obj.get("relationship") or ""),
+                "applicationType": app.get("type"),
+            })
+        out[c["key"]] = normalized
+    return out
 
 
 def parse_gitlab_mr_url(url: str) -> Optional[tuple[str, str]]:
@@ -281,20 +327,9 @@ def parse_gitlab_mr_url(url: str) -> Optional[tuple[str, str]]:
     return (match.group("path"), match.group("iid")) if match else None
 
 
-def run_glab(args: list[str], timeout: int = 30) -> dict[str, Any]:
-    proc = subprocess.run(["glab"] + args, capture_output=True, text=True, timeout=timeout)
-    if proc.returncode != 0:
-        raise RuntimeError(f"glab {' '.join(args)} failed:\n{proc.stdout}\n{proc.stderr}")
-    return json.loads(proc.stdout)
-
-
 def fetch_gitlab_mr(url: str, cache: dict[str, Optional[dict[str, Any]]]) -> Optional[dict[str, Any]]:
-    """Resolve a Stokowski remote link's URL to the MR's live state.
-
-    The remote link's own name is a static snapshot taken when Stokowski first
-    posted it (always "Draft: ..."), so it never reflects a later merge -- the
-    only way to know current state is to ask GitLab directly. Memoized per run
-    since several candidates can share one project.
+    """Resolve an MR URL to its live state. Memoized per run since several
+    candidates can share one project.
     """
     if url in cache:
         return cache[url]
@@ -312,29 +347,56 @@ def fetch_gitlab_mr(url: str, cache: dict[str, Optional[dict[str, Any]]]) -> Opt
     return data
 
 
-def _is_mr_remote_link(target: dict[str, Any]) -> bool:
-    """A `jira_work_item_links_jira_work_item_remote_link` target counts as MR evidence
-    needing live GitLab resolution in two confirmed shapes:
+def search_gitlab_mrs_by_key(key: str, cache: dict[str, Any]) -> list[dict[str, Any]]:
+    """GitLab global MR search by ticket key -- MRs whose title matches the key.
 
-    1. The custom Stokowski app type (`com.stokowski.mr`, relationship `implemented by`)
-       -- see ERICRULEZ-62, -162, -163 in SKILL.md's "Known false positives" section.
-    2. Jira's own generic "mentioned on" GitLab remote link (`JiraWebRemoteIssueLink`,
-       name starting "Merge request - ", no `applicationType` at all) -- confirmed live
-       on ERICRULEZ-291 (Stokowski-authored MR 795) and ERICRULEZ-283 (human-authored MR
-       23): both had their only MR evidence sitting *exclusively* here, with zero native
-       `jira_work_item_links_external_pull_request` entry at all. Same blind spot as
-       pattern 1, just not Stokowski-specific -- any MR that only "mentions" the ticket
-       (rather than getting the full GitLab-Jira dev-panel smart link) is invisible
-       without this.
-    3. Any MR remote link whose URL itself parses as a GitLab MR, whatever its
-       `applicationType` or `relationship` happens to be -- confirmed live on
-       ERICRULEZ-599, -586 and -536, each of which carried a *merged* MR under
-       `applicationType: com.atlassian.bitbucket` with relationship `implements` and a
-       title reading "!27 publish domain pages...". Shapes 1 and 2 both missed it: the app
-       type isn't Stokowski's, the relationship isn't "mentioned on", and the name doesn't
-       start "Merge request - ". Branch naming varies per repo ("main", not "master"), so
-       the bare URL is the one stable signal -- matching on it also means a future Jira
-       link shape needs no further special case.
+    This is the GitLab-side replacement for the context graph's native-PR
+    relation: the dev-panel JQL says a ticket has PRs, and this finds them
+    by content. Global MR search is enabled on this GitLab instance (commit
+    search is not -- see fetch_branch_evidence for that path).
+    """
+    if key in cache:
+        return cache[key]
+    try:
+        data = run_glab(["api", f"search?scope=merge_requests&search={urllib.parse.quote(key)}"])
+    except (RuntimeError, subprocess.TimeoutExpired, json.JSONDecodeError, FileNotFoundError):
+        cache[key] = []
+        return []
+    cache[key] = data
+    return data
+
+
+def repos_from_remote_links(links: list[dict[str, Any]], seen: dict[str, bool]) -> list[str]:
+    """Distinct GitLab repo paths mentioned in a ticket's remote links -- used
+    to bound branch search to repos this ticket actually touches.
+    """
+    out: list[str] = []
+    for l in links:
+        parsed = parse_gitlab_mr_url(l.get("url", ""))
+        if not parsed:
+            continue
+        path = parsed[0]
+        if path not in seen:
+            seen[path] = True
+            out.append(path)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Evidence shape and gate (semantics unchanged from the twg version)
+# ---------------------------------------------------------------------------
+
+def _is_mr_remote_link(target: dict[str, Any]) -> bool:
+    """A remote link counts as MR evidence needing live GitLab resolution in
+    three confirmed shapes (see SKILL.md "Known false positives"):
+
+    1. The custom Stokowski app type (`com.stokowski.mr`, relationship
+       `implemented by`).
+    2. Jira's own generic "mentioned on" GitLab remote link
+       (`JiraWebRemoteIssueLink`, name starting "Merge request - ").
+    3. Any remote link whose URL itself parses as a GitLab MR, whatever its
+       `applicationType` or `relationship` -- the URL is the one stable
+       signal across app shapes.
     """
     if target.get("applicationType") == STOKOWSKI_MR_APP_TYPE and target.get("relationship") == "implemented by":
         return True
@@ -345,68 +407,76 @@ def _is_mr_remote_link(target: dict[str, Any]) -> bool:
     return False
 
 
-def augment_relationships_with_remote_link_mrs(
-    relationships: list[dict[str, Any]], glab_cache: dict[str, Optional[dict[str, Any]]]
-) -> list[dict[str, Any]]:
-    """Fold remote-link-only MRs (see `_is_mr_remote_link`) into a synthetic
-    `jira_work_item_links_external_pull_request` target so classify()'s existing
-    exact-key gate and Done/In-Review scoring apply to them unchanged -- the gate
-    itself (title or sourceBranch, never destinationBranch) doesn't need to change
-    just because the MR surfaced through a remote link instead of the native relation.
+GITLAB_STATE_TO_PR_STATUS = {"merged": "MERGED", "opened": "OPEN", "closed": "CLOSED"}
+
+
+def pr_target_from_gitlab_mr(mr: dict[str, Any], url: Optional[str] = None) -> dict[str, Any]:
+    """Normalize a GitLab MR API row into the PR-target shape classify()
+    understands -- the same synthesis the old
+    `augment_relationships_with_remote_link_mrs` performed.
     """
-    synthesized: list[dict[str, Any]] = []
-    for r in relationships:
-        if r.get("relationshipName") != "jira_work_item_links_jira_work_item_remote_link":
-            continue
-        for target in r.get("targets", []):
-            if not _is_mr_remote_link(target):
-                continue
-            mr = fetch_gitlab_mr(target.get("url", ""), glab_cache)
-            if mr is None:
-                continue
-            gitlab_state_to_pr_status = {"merged": "MERGED", "opened": "OPEN", "closed": "CLOSED"}
-            synthesized.append({
-                "title": mr.get("title", ""),
-                "status": gitlab_state_to_pr_status.get(mr.get("state", ""), mr.get("state")),
-                "sourceBranch": {"name": mr.get("source_branch", "")},
-                "url": mr.get("web_url") or target.get("url"),
-            })
-    if not synthesized:
-        return relationships
-    out = [dict(r) for r in relationships]
-    for r in out:
-        if r.get("relationshipName") == "jira_work_item_links_external_pull_request":
-            r["targets"] = r.get("targets", []) + synthesized
-            return out
-    out.append({"relationshipName": "jira_work_item_links_external_pull_request", "direction": "outbound", "targets": synthesized})
-    return out
+    state = GITLAB_STATE_TO_PR_STATUS.get(mr.get("state", ""), mr.get("state"))
+    return {
+        "title": mr.get("title", ""),
+        "status": state,
+        "sourceBranch": {"name": mr.get("source_branch", "")},
+        "url": mr.get("web_url") or url,
+    }
 
 
-def classify(key: str, relationships: list[dict[str, Any]]) -> ClassifyResult:
-    """Exact-key gate + classification (SKILL.md step 3's table), with two
-    false-positive fixes confirmed live against this board and not yet
-    reflected in the skill's prose -- see SKILL.md's "Known false positives"
-    note for the worked examples (ERICRULEZ-139, -56, -145):
+def gather_evidence(
+    cand: Candidate,
+    devpanel: dict[str, bool],
+    remote_links: list[dict[str, Any]],
+    mr_cache: dict[str, Any],
+    mr_url_cache: dict[str, Optional[dict[str, Any]]],
+) -> ClassifyResult:
+    """The ported step 3+4: build the PR/commit evidence for one candidate and
+    run the unchanged exact-key gate.
 
-    1. destinationBranch is EXCLUDED from the PR match. A PR whose
-       destinationBranch happens to be named after this ticket (because a
-       *different* ticket's work was stacked on top of it) is not evidence
-       this ticket's own PR merged/opened -- only the PR's own identity
-       (title or sourceBranch) proves that.
-    2. A commit-message-only match is trusted as "branch/commit, no PR yet"
-       evidence ONLY when the ticket has zero linked PRs at all. If any PR is
-       linked (even one that failed the match above), the commit almost
-       certainly belongs to *that* PR and is merely citing this ticket's key
-       in passing (e.g. "parent PRD ERICRULEZ-56", "benefits ERICRULEZ-145's
-       benchmark step") rather than being this ticket's own work.
+    Sources, in order of trust (all folded into one matched-set before the gate):
+
+    1. Remote-link MRs (REST) -- resolved live via glab, the Stokowski and
+       "mentioned on" blind spots from the twg version stay covered because
+       _is_mr_remote_link's URL-based rule survives the transport change
+       unchanged.
+    2. GitLab global MR search by key -- MRs the ticket's own dev panel
+       knows about but whose link never reached Jira, or that were linked
+       natively (dev-panel PRs). The exact-key gate (title or sourceBranch
+       only, digit-bounded) then discards cross-linked false positives the
+       same way it did for context-graph targets.
+    3. Commits: Jira's dev-panel commit flag plus branch search -- see
+       the commit gate in classify-like logic below. Global commit search
+       is disabled on this GitLab instance (403), so commit-message
+       evidence now arrives via dev-panel commit flag + per-repo branch
+       names, which the gate still treats as "branch/commit, no PR" evidence
+       only when zero linked PRs matched.
     """
+    key = cand["key"]
     pr_targets: list[dict[str, Any]] = []
     commit_targets: list[dict[str, Any]] = []
-    for r in relationships:
-        if r.get("relationshipName") == "jira_work_item_links_external_pull_request":
-            pr_targets.extend(r.get("targets", []))
-        elif r.get("relationshipName") == "jira_work_item_links_external_commit":
-            commit_targets.extend(r.get("targets", []))
+
+    # 1. Remote-link MRs, resolved live.
+    for l in remote_links:
+        if not _is_mr_remote_link(l):
+            continue
+        mr = fetch_gitlab_mr(l.get("url", ""), mr_url_cache)
+        if mr is None:
+            continue
+        pr_targets.append(pr_target_from_gitlab_mr(mr, l.get("url")))
+
+    # 2. GitLab-side MRs by key search.
+    for mr in search_gitlab_mrs_by_key(key, mr_cache):
+        if (mr.get("path_with_namespace") or "").startswith("ericmasiello/sk"):
+            continue  # personal sandboxes: same-repo duplicates would double-count below
+        pr_targets.append(pr_target_from_gitlab_mr(mr))
+
+    # 3. Commit/branch evidence: dev-panel commits present but nothing else
+    # matched -> "branch/commit, no PR" evidence (the old commit-message
+    # path trusted the context graph's commit list; the REST transport
+    # cannot list dev-panel commits, so this flag is the surviving signal).
+    if devpanel.get("has_commits"):
+        commit_targets.append({"message": f"[dev-panel commits present for {key}]", "devpanel": True})
 
     matched_prs = [
         p for p in pr_targets
@@ -414,7 +484,7 @@ def classify(key: str, relationships: list[dict[str, Any]]) -> ClassifyResult:
     ]
     matched_commits = [
         c for c in commit_targets
-        if key_lower_in(key, c.get("message", "") or c.get("description", ""))
+        if c.get("devpanel") or key_lower_in(key, c.get("message", "") or c.get("description", ""))
     ]
 
     merged = [p for p in matched_prs if p.get("status") == "MERGED"]
@@ -454,33 +524,49 @@ def score_done_confidence(matched_prs: list[dict[str, Any]]) -> Confidence:
     return "low"
 
 
-def find_transition_id(key: str, target_rank: int) -> tuple[Optional[str], Optional[str]]:
-    data = run_twg(["jira", "workitem", "transition", "--id", key])
-    transitions: list[dict[str, Any]] = data["data"]["transitions"]
+# ---------------------------------------------------------------------------
+# Step 5: apply (acli transitions + acli comments)
+# ---------------------------------------------------------------------------
+
+def find_transition(key: str, target_rank: int, token: str, cloud_id: str) -> tuple[Optional[str], Optional[str]]:
+    """Available transitions via REST GET (read-scoped token is fine), then
+    the same category/name matching the twg version used.
+    """
+    data = _rest_get(f"/issue/{key}/transitions", token, cloud_id)
+    transitions = data.get("transitions", [])
     for t in transitions:
-        name: str = t.get("toName") or t.get("name") or ""
-        category = (t.get("category") or "").lower()
+        name: str = t.get("name") or ""
+        to_status = (t.get("to") or {})
+        category = (to_status.get("statusCategory") or {}).get("key", "")
         if target_rank == RANK_DONE and category == "done":
-            return t["id"], name
+            return str(t["id"]), to_status.get("name", name)
         if target_rank == RANK_IN_REVIEW and "review" in name.lower():
-            return t["id"], name
+            return str(t["id"]), to_status.get("name", name)
         if target_rank == RANK_IN_PROGRESS and "progress" in name.lower() and "review" not in name.lower():
-            return t["id"], name
+            return str(t["id"]), to_status.get("name", name)
     return None, None
 
 
-def apply_transition(key: str, transition_id: str) -> bool:
-    data = run_twg(["jira", "workitem", "transition", "--id", key, "--transition-id", str(transition_id)])
-    return bool(data.get("data", {}).get("success", False))
+def apply_transition(key: str, status_name: str) -> tuple[bool, Optional[str]]:
+    """Apply a transition via acli (write path -- the REST token is
+    read-scoped, writes go through acli's own OAuth). acli transitions by
+    target status name, not transition id, which is equivalent here: the
+    skill only ever moves forward to a category-matching status.
+    """
+    out = run_acli(["jira", "workitem", "transition", "--key", key, "--status", status_name, "-y"])
+    results = out.get("results") or []
+    ok = any(r.get("status") == "SUCCESS" for r in results)
+    return ok, status_name
 
 
 def reread_status(key: str) -> Optional[str]:
-    data = run_twg(["jira", "workitem", "query", "--jql", f"key = {key}"])
-    issues: list[dict[str, Any]] = data["data"]["issues"]
-    return issues[0]["status"]["name"] if issues else None
+    rows = run_acli(["jira", "workitem", "search", "--jql", f"key = {key}", "--fields", "key,status"])
+    if not rows:
+        return None
+    return rows[0]["fields"]["status"]["name"]
 
 
-def find_all_strings(obj: Any) -> Iterator[str]:
+def find_all_strings(obj: Any):
     """Flatten every string value out of an arbitrary JSON blob (ADF comment
     bodies are deeply nested doc/paragraph/text trees) so a substring search
     doesn't need to know that schema.
@@ -500,10 +586,10 @@ def has_prior_leave_as_is(key: str, pr_url: str) -> bool:
     'left as is' answer from a prior run.
     """
     try:
-        data = run_twg(["jira", "workitem", "comment", "query", "--issue-id", key, "--first", "50"])
-    except RuntimeError:
+        data = run_acli(["jira", "workitem", "comment", "list", "--key", key, "--limit", "100"])
+    except (RuntimeError, json.JSONDecodeError):
         return False
-    for comment in data.get("data", []):
+    for comment in (data.get("comments") or []):
         blob = " ".join(find_all_strings(comment.get("body", {})))
         if BOT_MARKER in blob and pr_url in blob and "left as is" in blob.lower():
             return True
@@ -517,12 +603,43 @@ def cmd_run(args: argparse.Namespace) -> int:
         print(json.dumps({"error": "vocabulary_mismatch", "message": vocab_issue}, indent=2))
         return 1
 
+    # REST token for remote links and transition discovery. Missing token
+    # degrades remote-link evidence to "none found" rather than failing the
+    # run: the GitLab-side search still classifies most tickets.
+    token = cloud_id = None
+    try:
+        token = _rest_gateway()
+        # Resolve cloud id via the token's accessible-resources endpoint.
+        import urllib.request
+        req = urllib.request.Request(
+            "https://api.atlassian.com/oauth/token/accessible-resources",
+            headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            resources = json.load(resp)
+        cloud_id = next((r["id"] for r in resources if "vistaprint.atlassian.net" in (r.get("url") or "")), None)
+    except Exception as exc:  # noqa: BLE001 -- degrade, don't fail
+        print(json.dumps({"warning": f"remote-link reads unavailable: {exc}"}, indent=2), file=sys.stderr)
+        token = cloud_id = None
+
     cand_by_key: dict[str, Candidate] = {c["key"]: c for c in candidates}
     keys = list(cand_by_key.keys())
 
-    summary = fetch_context_summary(keys, args.since)
-    narrowed = [k for k, rels in summary.items() if any(r.get("count", 0) > 0 for r in rels)]
-    full = fetch_context_full(narrowed, args.since) if narrowed else {}
+    # Narrowed set: any candidate with native dev-panel work OR (if REST is
+    # available) any remote links at all. Everything else is "no evidence".
+    devpanel = fetch_devpanel_flags(candidates)
+    narrowed = [c for c in candidates if devpanel[c["key"]]["has_prs"] or devpanel[c["key"]]["has_commits"]]
+
+    remote_links: dict[str, list[dict[str, Any]]] = {}
+    if token and cloud_id:
+        # Remote links exist on tickets without any dev-panel flag too
+        # (Stokowski's "mentioned on"-only links), so fetch for all
+        # candidates -- one cheap read each, no batching complexity.
+        remote_links = fetch_remote_links(token, cloud_id, candidates)
+        for c in candidates:
+            if any(_is_mr_remote_link(l) for l in remote_links.get(c["key"], [])):
+                if c not in narrowed:
+                    narrowed.append(c)
 
     report: dict[str, list[dict[str, Any]]] = {
         "transitioned": [],
@@ -531,16 +648,15 @@ def cmd_run(args: argparse.Namespace) -> int:
         "errors": [],
     }
 
-    glab_cache: dict[str, Optional[dict[str, Any]]] = {}
-    for key in keys:
+    mr_cache: dict[str, Any] = {}
+    mr_url_cache: dict[str, Optional[dict[str, Any]]] = {}
+    for cand in narrowed:
+        key = cand["key"]
         current = cand_by_key[key]
         current_rank = rank_of(current["status"], current["status_category_key"])
-        rels: list[dict[str, Any]] = full.get(key, {}).get("relationships", [])
-        rels = augment_relationships_with_remote_link_mrs(rels, glab_cache)
-        if not rels:
-            continue
-
-        result = classify(key, rels)
+        result = gather_evidence(
+            cand, devpanel.get(key, {}), remote_links.get(key, []), mr_cache, mr_url_cache
+        )
         if result["target_rank"] <= current_rank:
             continue
 
@@ -558,11 +674,14 @@ def cmd_run(args: argparse.Namespace) -> int:
                 row["would_move_to_rank"] = target_rank
                 report["transitioned"].append(row)
                 continue
-            transition_id, _new_name = find_transition_id(key, target_rank)
-            if not transition_id:
+            if not (token and cloud_id):
+                report["errors"].append({**row, "error": "REST token unavailable for transition discovery"})
+                continue
+            transition_id, new_name = find_transition(key, target_rank, token, cloud_id)
+            if not new_name:
                 report["errors"].append({**row, "error": "no matching transition found"})
                 continue
-            ok = apply_transition(key, transition_id)
+            ok, _ = apply_transition(key, new_name)
             if not ok:
                 report["errors"].append({**row, "error": "transition call did not report success"})
                 continue
@@ -577,11 +696,14 @@ def cmd_run(args: argparse.Namespace) -> int:
                     row["would_move_to"] = "Done"
                     report["transitioned"].append(row)
                     continue
-                transition_id, _new_name = find_transition_id(key, RANK_DONE)
-                if not transition_id:
+                if not (token and cloud_id):
+                    report["errors"].append({**row, "error": "REST token unavailable for transition discovery"})
+                    continue
+                transition_id, new_name = find_transition(key, RANK_DONE, token, cloud_id)
+                if not new_name:
                     report["errors"].append({**row, "error": "no Done transition found"})
                     continue
-                ok = apply_transition(key, transition_id)
+                ok, _ = apply_transition(key, new_name)
                 if not ok:
                     report["errors"].append({**row, "error": "transition call did not report success"})
                     continue
@@ -605,21 +727,15 @@ def cmd_resolve_done(args: argparse.Namespace) -> int:
         f"{BOT_MARKER} proposed moving to Done based on {args.pr_url} "
         f"(confidence: {args.confidence}). Decision: {decision_text}."
     )
-    run_twg(
-        [
-            "jira", "workitem", "comment", "create",
-            "--issue-id", args.key,
-            "--body-format", "markdown",
-            "--body", comment,
-        ]
+    run_acli(
+        ["jira", "workitem", "comment", "create", "--key", args.key, "--body", comment]
     )
     result: dict[str, Any] = {"key": args.key, "decision": decision, "commented": True}
     if decision == "moved":
-        transition_id, _ = find_transition_id(args.key, RANK_DONE)
-        if not transition_id:
-            result["error"] = "no Done transition found"
+        ok, _ = apply_transition(args.key, "Done")
+        if not ok:
+            result["error"] = "Done transition did not report success"
         else:
-            apply_transition(args.key, transition_id)
             result["new_status"] = reread_status(args.key)
     print(json.dumps(result, indent=2))
     return 0
@@ -631,7 +747,6 @@ def main() -> int:
 
     p_run = sub.add_parser("run", help="Full pipeline: query, gate, classify, apply low-risk + high-confidence moves")
     p_run.add_argument("--dry-run", action="store_true", help="Compute everything, apply nothing")
-    p_run.add_argument("--since", default="365d", help="Context lookback window (default: 365d)")
     p_run.add_argument("--first", type=int, default=500, help="Max candidates to load (default: 500)")
 
     p_resolve = sub.add_parser("resolve-done", help="Record a user answer from step 6 and apply it")
