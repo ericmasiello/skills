@@ -1,6 +1,6 @@
 ---
 name: vista-atlassian
-description: Interact with Atlassian Jira and Confluence using the official `twg` (Teamwork Graph CLI) as the primary tool, with the Rovo MCP server as a fallback when `twg` is unavailable. Use when querying Jira issues, searching with JQL, viewing or editing Confluence pages, creating issues or pages, transitioning work items, adding comments, managing sprints or boards, or any Atlassian product interaction.
+description: Interact with Atlassian Jira and Confluence. Jira goes through `acli` (direct REST, free) and Confluence through the REST API with the OAuth token `twg env --exec` mints (near-free). Never call `twg`'s GraphQL commands — they are billed as Rovo credits. Use when querying Jira issues, searching with JQL, viewing or editing Confluence pages, creating issues or pages, transitioning work items, adding comments, managing sprints or boards, or any Atlassian product interaction.
 ---
 
 # Atlassian (Jira + Confluence)
@@ -12,77 +12,50 @@ description: Interact with Atlassian Jira and Confluence using the official `twg
 | Jira       | vistaprint.atlassian.net  |
 | Confluence | vistaprint.atlassian.net  |
 
-Run `twg doctor` if unsure which site/org the CLI is currently authenticated against; run `twg access` to see which products, sites, and orgs the current token can reach.
+Jira: `acli auth status` (already authenticated as emasiello@vista.com). Confluence: the `twg env --exec` token (see below). If `twg` sign-in itself is broken, `twg doctor` diagnoses it.
 
-## Tool Routing
+## Tool Routing (2026-12-03: Rovo credits)
 
-**Use `twg` (primary)** — run via `bash` tool. `twg` is Atlassian's own agent-first CLI (`developer.atlassian.com/cloud/twg-cli/`), superseding `acli` for agent use: it standardizes command/output shape across products and covers everything this skill needs — Jira work items, boards, sprints, filters, and full Confluence CRUD + CQL search (the acli/MCP split this skill used before `twg` existed is gone; `twg` alone covers both).
+**`twg`'s GraphQL gateway calls are billed as Rovo credits** (Atlassian changed billing to pay-as-you-go; Vistaprint capped this user at 200K/month after a scheduled job burned 325K in 30 days). The `backend: agg` commands — `twg jira ...`, `twg confluence ...`, `twg context ...`, and everything else that queries data — all go through the gateway. **Do not call them** in skills, scripts, or scheduled runs.
 
-**Use Rovo MCP (fallback)** — `io.vista/atlassian-mcp` (remote server, disabled by default) — only if `twg` is not installed/authenticated in the current environment. See "MCP Fallback Protocol" below.
+Allowed `twg` surface, which is not credit-billed:
+- `twg env --exec -- <command>` — mints a fresh OAuth token (`TWG_OAUTH_ACCESS_TOKEN`) and runs a command with it. One token per invocation, near-zero cost. This is the ONLY `twg` command to use.
 
-### Don't hardcode command syntax — discover it live
+| Task | Use |
+|---|---|
+| Jira JQL search | `acli jira workitem search --jql "<jql>" --paginate --fields "key,summary,status" --json` |
+| Jira view one issue | `acli jira workitem view <KEY> --fields "<fields>" --json` |
+| Jira create/edit | `acli jira workitem create` / `acli jira workitem edit` |
+| Jira transition | `acli jira workitem transition --key <KEY> --status "<Status name>" -y` |
+| Jira comments | `acli jira workitem comment create/list/update --key <KEY>` |
+| Jira links | `acli jira workitem link list/create --key <KEY>` |
+| Jira filters | `acli jira filter get/update` |
+| Jira remote links | REST: `twg env --exec -- curl -H "Authorization: Bearer $TWG_OAUTH_ACCESS_TOKEN" "https://api.atlassian.com/ex/jira/<cloud-id>/rest/api/3/issue/<KEY>/remotelink"` (acli has no remote-link command; `<cloud-id>` = `d0d09142-cff1-4724-ac8b-8f10f111b61e` for vistaprint.atlassian.net, or resolve via `/oauth/token/accessible-resources`) |
+| Jira transitions list | REST: `.../rest/api/3/issue/<KEY>/transitions` (same token; it is read-scoped, fine for GETs) |
+| Confluence read page | REST: `twg env --exec -- curl -H "Authorization: Bearer $TWG_OAUTH_ACCESS_TOKEN" "https://api.atlassian.com/ex/confluence/<cloud-id>/wiki/api/v2/pages/<id>?body-format=storage"` |
+| Confluence write page | REST `PUT .../wiki/api/v2/pages/<id>` with `{"id","status":"current","title","body":{"representation":"storage","value":<html>},"version":{"number":<current+1>,"message":<why>}}` — the version number is a compare-and-swap; a 409 means someone saved since your read. (acli's `confluence page view` is read-only — no acli write exists.) |
 
-`twg`'s command surface is large and evolves independently of this skill. Instead of memorizing flags here, discover them at call time, exactly as Atlassian's own docs instruct agents to:
+**Python instead of curl**: for scripts, read the token from `os.environ["TWG_OAUTH_ACCESS_TOKEN"]` and call `api.atlassian.com` with `requests`/`urllib` — the exact pattern `cortex-scorecard-validator`'s `domain_refresh/confluence.py` uses (see that file for the full client, including the 409 Conflict handling).
 
-```bash
-twg help                                   # top-level namespaces
-twg help jira workitem                     # commands in a namespace
-twg help describe "jira workitem create"   # exact args/flags/examples for one command
-twg help discover-skills "sprint prioritization" --skill twg-jira   # find relevant reference docs
-```
+### Formatting rules
 
-Use `twg help describe <path>` before any command whose exact arguments, choices, or defaults matter — don't guess flags from memory or from an older skill revision.
+- acli comment/description bodies: plain text or the CLI's documented formats; pass `--json` and read the echoed result to confirm.
+- Confluence REST writes use `representation: "storage"`. The storage format is XHTML-ish; status lozenges are `<span data-type="status" data-color="...">Label</span>` (not the old `<ac:structured-macro>` XML), smart links carry `data-confluence-metadata`. When re-submitting a fetched body, strip churn (`data-local-id` on `<figure>`, `versionAtSave` in smart-link metadata) before diffing.
 
-### Verified command surface (names only — confirm flags via `twg help describe`)
+### Gotchas
 
-| Domain     | Operation                          | Command                                    |
-|------------|-------------------------------------|---------------------------------------------|
-| Jira       | JQL search                          | `twg jira workitem query`                   |
-| Jira       | Fuzzy text search                   | `twg jira workitem search`                   |
-| Jira       | View one work item                  | `twg jira workitem get`                      |
-| Jira       | Create work item                    | `twg jira workitem create`                   |
-| Jira       | Edit work item                      | `twg jira workitem update`                   |
-| Jira       | List valid transitions              | `twg jira workitem transitions query --id <key>` |
-| Jira       | Transition work item                | `twg jira workitem update --id <key> --status "<Status name>"` (the tool's own `transitions query` output points here; `twg jira workitem transition --id <key> --transition-id <id\|name>` also works) |
-| Jira       | Comment                             | `twg jira workitem comment create/query/update/delete` |
-| Jira       | Link two work items                 | `twg jira workitem link workitem`            |
-| Jira       | Board / sprint                      | `twg jira board query/create/get`, `twg jira sprint create/start/complete/workitems query` |
-| Jira       | Project admin ("space" in `twg`'s naming = Jira project) | `twg jira space create/get/query/update` |
-| Jira       | JSM request (not a plain work item) | `twg jsm request create` — use this instead of `jira workitem create` when the target project is a service desk |
-| Confluence | CQL search                          | `twg confluence search query`                |
-| Confluence | Natural-text search                 | `twg confluence search text`                 |
-| Confluence | Read a page/blogpost/whiteboard     | `twg confluence content get`                 |
-| Confluence | Create page/blog/whiteboard/etc.    | `twg confluence content create`              |
-| Confluence | Update content                      | `twg confluence content update` (also: `move`, `copy`, `archive`, `delete-draft`) |
-| Confluence | Comments                            | `twg confluence content comments create/query/reply/resolve` |
-| Confluence | Attachments                         | `twg confluence content attachments upload/list/download` |
-| Confluence | Spaces                              | `twg confluence space *` |
-
-All of the above run on the free tier (no Rovo Credits). Cross-product "Enriched" commands (`twg context`, `twg subgraph`, `twg collaborators`, `twg rovo search`, `twg search-code`, etc.) consume Rovo Credits — reach for `twg confluence search query` / `twg jira workitem query` first, and only use an Enriched command when the task genuinely needs cross-product graph context (e.g. "who else is touching this issue").
-
-### Crucial formatting rule for descriptions and comments
-
-`twg jira workitem create` and `twg jira workitem update` default `--description-format` to `html`. When passing Markdown text in `--description`, **always explicitly pass `--description-format markdown`**. Apply the same rule to other comment/body fields:
-- `twg jira workitem update`: pass `--comment-format markdown` or `--transition-comment-format markdown`
-- `twg jira workitem comment create`: pass `--body-format markdown`
-
-Without the explicit `markdown` format flag, Jira treats Markdown syntax as plain/HTML text and stores unrendered literal characters (e.g. `## Heading`, `- [ ]`, backticks) instead of compiling into native Atlassian Document Format (ADF) nodes.
-
-### Search index lags writes — don't verify a just-made change with `workitem query`
-
-(Gap found 2026-10-29.) Immediately after a `twg jira workitem update` (e.g. a priority-field change), a `twg jira workitem query` JQL search can still return stale results for a few seconds — including omitting the issue you just changed, or showing its old field value, even when the query's own filter should exclude/include it based on the new value. This is index lag, not a failed write. To verify a write landed, read the issue directly instead: `twg jira workitem get <key> --field <field>` (or `--full`) hits the issue API, not the search index, and reflects the write immediately. Reserve `workitem query`/JQL for discovery across many issues, not for confirming a single just-made edit.
+- **acli `--fields` must not be bare `key`**: request `key,summary` or rows come back null. `key` is always included in output regardless.
+- **Search index lags writes**: after an edit, JQL can return stale results for seconds. Verify a just-made change with `acli jira workitem view <KEY>`, not search.
+- **The REST token's scope list lies**: `accessible-resources` reports only `read:jira-work`, but it reads Confluence v2 pages and the domain-refresh publishes write with it. Treat a 403 as the real scope answer, not the listed scopes.
+- **Jira dev-panel details are not readable**: `development[pullrequests].all > 0` / `development[commits].all > 0` work as JQL *predicates* (use them to narrow searches), but no tool returns the PR/commit details behind them. Get MR state from GitLab (`glab api "search?scope=merge_requests&search=<KEY>"`) or remote links instead.
+- **GitLab global search**: MR search by key works; commit search is disabled (403) on this instance. Per-repo branch search works.
 
 ## MCP Fallback Protocol
 
-Only needed if `twg` isn't installed/authenticated. The Rovo MCP server (`io.vista/atlassian-mcp`) is **disabled by default**.
+The Rovo MCP server (`io.vista/atlassian-mcp`) is disabled by default and also consumes credits — do not enable it as a fallback. If `acli`/`twg env --exec` are unavailable:
+1. Tell the user what's missing: `acli` (install from developer.atlassian.com/cloud/acli/) or `twg` sign-in (`twg doctor`).
+2. Degrade gracefully: ask for issue keys / page IDs directly; draft content and give the edit link for manual paste; provide comment text to post by hand.
 
-1. First, try to unblock `twg` itself — check `twg doctor`; if it's not installed, tell the user: "This needs the `twg` CLI — run `curl -fsSL --retry 2 https://teamwork-graph.atlassian.com/cli/install | bash` then `twg setup`, or I can fall back to MCP for this one operation."
-2. If the user wants the MCP fallback instead: tell them to run `/mcp` to enable `io.vista/atlassian-mcp`, then retry.
-3. If they decline both, degrade gracefully:
-   - **Search** → ask the user for issue keys / page IDs / URLs directly
-   - **Page/issue updates** → draft the content and give them the edit link for manual paste
-   - **Comments** → provide text for the user to post manually
+## Skills that still reference `twg` commands
 
-## Note on `twg`'s own official skill
-
-`twg setup` installs Atlassian's own maintained skill bundle to `~/.agents/skills/twg*` (`twg-jira`, `twg-confluence`, `twg-context-discovery`, etc.) — that bundle is the authoritative, self-updating source for command discovery and Atlassian-wide workflows. This skill exists only to pin the Vistaprint-specific site/auth context above; it deliberately does not duplicate `twg`'s own command reference (see `docs/adr/0008-*.md` for why).
+Older skills may still show `twg jira ...` / `twg confluence ...` command examples. When following such a skill, substitute per the routing table above rather than running the literal commands; and fix the skill's text as you touch it (see `ericrulez-status-sync/SKILL.md` for the ported pattern). Do not "helpfully" run a twg GraphQL command because a skill's old text says to.
