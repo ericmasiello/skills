@@ -25,6 +25,12 @@ class TestRankOf(unittest.TestCase):
     def test_done_category_outranks_everything(self):
         self.assertEqual(sync.rank_of("Done", "done"), sync.RANK_DONE)
 
+    def test_done_category_is_checked_before_the_review_substring(self):
+        # A done-category status whose name also happens to contain "review"
+        # (e.g. a board's "Reviewed & Closed") must still rank as Done -- the
+        # statusCategory check has to run first, not the name heuristic.
+        self.assertEqual(sync.rank_of("Reviewed & Closed", "done"), sync.RANK_DONE)
+
     def test_review_name_beats_indeterminate_tie(self):
         # "In Progress" and "In Review" share statusCategory "indeterminate" on
         # this board; only the "review" substring in the name tells them apart.
@@ -146,6 +152,41 @@ class TestGatherEvidence(unittest.TestCase):
         result = sync.gather_evidence(cand, {"has_prs": True, "has_commits": False}, [], mr_cache, {})
         self.assertEqual(result["target_rank"], sync.RANK_NO_EVIDENCE)
         self.assertEqual(result["unmatched_pr_count"], 1)
+
+    def test_stacked_destination_branch_is_rejected(self):
+        # ERICRULEZ-140's PR merging INTO ERICRULEZ-139's still-open branch
+        # (target_branch, not source_branch) is not evidence 139 itself
+        # shipped. pr_target_from_gitlab_mr never carries target_branch into
+        # the shape the gate checks, so this must stay NO_EVIDENCE even
+        # though the raw GitLab MR row below names 139 as its destination.
+        cand = make_candidate("ERICRULEZ-139")
+        raw_mr = {
+            "title": "fix(ERICRULEZ-140): ship it",
+            "state": "merged",
+            "source_branch": "ericrulez-140-fix",
+            "target_branch": "ericrulez-139",
+            "web_url": "https://gitlab.com/g/p/-/merge_requests/5",
+            "path_with_namespace": "g/p",
+        }
+        mr_cache = {"ERICRULEZ-139": [raw_mr]}
+        result = sync.gather_evidence(cand, {"has_prs": True, "has_commits": False}, [], mr_cache, {})
+        self.assertEqual(result["target_rank"], sync.RANK_NO_EVIDENCE)
+        self.assertEqual(result["unmatched_pr_count"], 1)
+
+    def test_closed_pr_is_not_evidence(self):
+        cand = make_candidate("ERICRULEZ-300")
+        mr_cache = {"ERICRULEZ-300": [_gitlab_mr("fix(ERICRULEZ-300): abandoned", "closed", "ericrulez-300-fix")]}
+        result = sync.gather_evidence(cand, {"has_prs": True, "has_commits": False}, [], mr_cache, {})
+        self.assertEqual(result["target_rank"], sync.RANK_NO_EVIDENCE)
+
+    def test_merged_pr_takes_precedence_over_a_same_key_open_pr(self):
+        cand = make_candidate("ERICRULEZ-400")
+        mr_cache = {"ERICRULEZ-400": [
+            _gitlab_mr("fix(ERICRULEZ-400): first attempt", "merged", "ericrulez-400-fix-1", url="https://gitlab.com/g/p/-/merge_requests/6"),
+            _gitlab_mr("fix(ERICRULEZ-400): follow-up", "opened", "ericrulez-400-fix-2", url="https://gitlab.com/g/p/-/merge_requests/7"),
+        ]}
+        result = sync.gather_evidence(cand, {"has_prs": True, "has_commits": False}, [], mr_cache, {})
+        self.assertEqual(result["target_rank"], sync.RANK_DONE)
 
     def test_citation_only_commit_is_rejected_when_a_pr_is_unmatched(self):
         # A dev-panel commit flag alongside an unmatched PR must NOT be read
