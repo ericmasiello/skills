@@ -300,9 +300,15 @@ def fetch_remote_links(token: str, cloud_id: str, candidates: list[Candidate]) -
 
     This is the one endpoint acli does not expose. The twg-minted token is
     read-scoped and GETs land on api.atlassian.com (REST), not the credit-
-    billed GraphQL gateway. One request per candidate that has any linked
-    work (devpanel flag or otherwise worth checking) -- bounded to the
-    narrowed set, not the whole board, to keep the run cheap and fast.
+    billed GraphQL gateway.
+
+    Called with the FULL candidate list, not the devpanel-narrowed set:
+    Stokowski's "mentioned on"-only remote links can be the *only* evidence
+    on a ticket with no native dev-panel PR/commit flag at all (see
+    SKILL.md's "Known false positives"), so narrowing here would silently
+    drop that evidence. One request per candidate -- for a ~135-ticket
+    board that's ~135 sequential `curl` calls, which is why a full `run`
+    takes a couple of minutes; see SKILL.md's "Run it" section.
     """
     out: dict[str, list[dict[str, Any]]] = {}
     for c in candidates:
@@ -641,7 +647,20 @@ def cmd_run(args: argparse.Namespace) -> int:
                 if c not in narrowed:
                     narrowed.append(c)
 
-    report: dict[str, list[dict[str, Any]]] = {
+    # Surfaced so an all-empty report below reads as "board already in sync"
+    # rather than "discovery silently found nothing" -- without these counts,
+    # telling the two apart means re-running the whole discovery pipeline by
+    # hand (candidates loaded, narrowed-set size, token/cloud_id resolution)
+    # against live Jira/GitLab just to audit a clean run.
+    stats: dict[str, Any] = {
+        "candidates_loaded": len(candidates),
+        "narrowed_count": len(narrowed),
+        "token_ok": bool(token),
+        "cloud_id_ok": bool(cloud_id),
+    }
+
+    report: dict[str, Any] = {
+        "stats": stats,
         "transitioned": [],
         "needs_question": [],
         "no_change": [],
