@@ -25,7 +25,9 @@ twg env --exec -- python3 .agents/skills/ericrulez-status-sync/scripts/sync.py r
 
 The `twg env --exec` wrapper only mints the read-scoped OAuth token the script uses for remote-link and transition reads — it makes no `twg` GraphQL calls, so it costs essentially nothing. Without it the run still works but finds no remote-link evidence and cannot discover transitions, so always use the wrapper.
 
-Stdlib-only (no pip install). Prints a JSON report: `transitioned` (moves it already applied), `needs_question` (Done candidates that need step 6 below), `no_change`, `errors`. Add `--dry-run` to see what it *would* do without writing anything — useful when validating a change to the script itself against the live board.
+Stdlib-only (no pip install). Prints a JSON report: `stats` (read this first — see `cmd_run`'s own comments in `sync.py` for what each field means and degrades to) plus `transitioned` (moves it already applied), `needs_question` (Done candidates that need step 6 below), `no_change`, `errors`. An all-empty `transitioned`/`needs_question`/`no_change`/`errors` with a healthy `stats` means the board is already in sync, not that discovery broke. Add `--dry-run` to see what it *would* do without writing anything — useful when validating a change to the script itself against the live board.
+
+A full run makes one REST call per candidate for remote-link discovery, over the whole board rather than just the devpanel-narrowed set (see `fetch_remote_links`'s docstring for why) — expect it to take a couple of minutes on a board this size and scale with board growth. Let it finish rather than re-invoking to check whether it's stuck.
 
 After the user answers a `needs_question` item, record and apply the decision with:
 
@@ -69,7 +71,7 @@ After the user answers, run `scripts/sync.py resolve-done` (see "Run it" above) 
 
 ## 7. Report
 
-One table built from the script's JSON output: ticket key, old status → new status (or "no change"), evidence (PR/branch URL), and confidence for any Done move. Call out separately which tickets triggered a question this run and how they were resolved (or that they're still pending an answer).
+One table built from the script's JSON output: ticket key, old status → new status (or "no change"), evidence (PR/branch URL), and confidence for any Done move. Call out separately which tickets triggered a question this run and how they were resolved (or that they're still pending an answer). If every bucket is empty, cite `stats` in the report (candidates loaded, narrowed count, token/cloud-id resolved) so "board already in sync" reads as a verified clean run, not an unconfirmed one.
 
 ## Not in scope
 
