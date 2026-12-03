@@ -124,6 +124,39 @@ def _rest_gateway() -> str:
     return token
 
 
+def _rest_gateway_or_none() -> Optional[str]:
+    """`_rest_gateway`, degrading to None instead of raising -- cmd_run's
+    entry point for a run invoked without `twg env --exec`, which should
+    still complete (remote-link evidence just comes up empty) rather than
+    fail outright.
+    """
+    try:
+        return _rest_gateway()
+    except RuntimeError:
+        return None
+
+
+def resolve_cloud_id(token: str, timeout: int = 30) -> Optional[str]:
+    """This workspace's Jira cloud id, via the token's own
+    accessible-resources endpoint -- the one REST call every other REST call
+    in this file needs the result of. Returns None (never raises) so a bad
+    token degrades cmd_run to "no remote-link evidence" instead of crashing
+    before any report prints.
+    """
+    import urllib.request
+    try:
+        req = urllib.request.Request(
+            "https://api.atlassian.com/oauth/token/accessible-resources",
+            headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            resources = json.load(resp)
+        return next((r["id"] for r in resources if "vistaprint.atlassian.net" in (r.get("url") or "")), None)
+    except Exception as exc:  # noqa: BLE001 -- degrade, don't fail
+        print(json.dumps({"warning": f"remote-link reads unavailable: {exc}"}, indent=2), file=sys.stderr)
+        return None
+
+
 def _rest_get(path: str, token: str, cloud_id: str, timeout: int = 60) -> Any:
     url = f"https://api.atlassian.com/ex/jira/{cloud_id}/rest/api/3{path}"
     proc = subprocess.run(
@@ -306,9 +339,8 @@ def fetch_remote_links(token: str, cloud_id: str, candidates: list[Candidate]) -
     Stokowski's "mentioned on"-only remote links can be the *only* evidence
     on a ticket with no native dev-panel PR/commit flag at all (see
     SKILL.md's "Known false positives"), so narrowing here would silently
-    drop that evidence. One request per candidate -- for a ~135-ticket
-    board that's ~135 sequential `curl` calls, which is why a full `run`
-    takes a couple of minutes; see SKILL.md's "Run it" section.
+    drop that evidence. One sequential `curl` subprocess per candidate --
+    this is the dominant cost of a full `run`, scaling with board size.
     """
     out: dict[str, list[dict[str, Any]]] = {}
     for c in candidates:
@@ -612,21 +644,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     # REST token for remote links and transition discovery. Missing token
     # degrades remote-link evidence to "none found" rather than failing the
     # run: the GitLab-side search still classifies most tickets.
-    token = cloud_id = None
-    try:
-        token = _rest_gateway()
-        # Resolve cloud id via the token's accessible-resources endpoint.
-        import urllib.request
-        req = urllib.request.Request(
-            "https://api.atlassian.com/oauth/token/accessible-resources",
-            headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
-        )
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            resources = json.load(resp)
-        cloud_id = next((r["id"] for r in resources if "vistaprint.atlassian.net" in (r.get("url") or "")), None)
-    except Exception as exc:  # noqa: BLE001 -- degrade, don't fail
-        print(json.dumps({"warning": f"remote-link reads unavailable: {exc}"}, indent=2), file=sys.stderr)
-        token = cloud_id = None
+    token = _rest_gateway_or_none()
+    cloud_id = resolve_cloud_id(token) if token else None
 
     cand_by_key: dict[str, Candidate] = {c["key"]: c for c in candidates}
     keys = list(cand_by_key.keys())
@@ -636,12 +655,24 @@ def cmd_run(args: argparse.Namespace) -> int:
     devpanel = fetch_devpanel_flags(candidates)
     narrowed = [c for c in candidates if devpanel[c["key"]]["has_prs"] or devpanel[c["key"]]["has_commits"]]
 
+    # Whether the remote-link read actually completed -- separate from
+    # token/cloud_id, which only say the token was obtained and the cloud id
+    # resolved, not that every later REST call against it succeeded. A token
+    # that goes bad mid-run (revoked, network blip) must still land here
+    # rather than raise past this point with no report printed at all: see
+    # `stats` below.
     remote_links: dict[str, list[dict[str, Any]]] = {}
+    remote_links_ok = False
     if token and cloud_id:
-        # Remote links exist on tickets without any dev-panel flag too
-        # (Stokowski's "mentioned on"-only links), so fetch for all
-        # candidates -- one cheap read each, no batching complexity.
-        remote_links = fetch_remote_links(token, cloud_id, candidates)
+        try:
+            # Remote links exist on tickets without any dev-panel flag too
+            # (Stokowski's "mentioned on"-only links), so fetch for all
+            # candidates -- see fetch_remote_links' docstring for the cost.
+            remote_links = fetch_remote_links(token, cloud_id, candidates)
+            remote_links_ok = True
+        except Exception as exc:  # noqa: BLE001 -- degrade, don't fail
+            print(json.dumps({"warning": f"remote-link reads failed mid-run: {exc}"}, indent=2), file=sys.stderr)
+            remote_links = {}
         for c in candidates:
             if any(_is_mr_remote_link(l) for l in remote_links.get(c["key"], [])):
                 if c not in narrowed:
@@ -650,13 +681,13 @@ def cmd_run(args: argparse.Namespace) -> int:
     # Surfaced so an all-empty report below reads as "board already in sync"
     # rather than "discovery silently found nothing" -- without these counts,
     # telling the two apart means re-running the whole discovery pipeline by
-    # hand (candidates loaded, narrowed-set size, token/cloud_id resolution)
-    # against live Jira/GitLab just to audit a clean run.
+    # hand against live Jira/GitLab just to audit a clean run.
     stats: dict[str, Any] = {
         "candidates_loaded": len(candidates),
         "narrowed_count": len(narrowed),
         "token_ok": bool(token),
         "cloud_id_ok": bool(cloud_id),
+        "remote_links_ok": remote_links_ok,
     }
 
     report: dict[str, Any] = {
