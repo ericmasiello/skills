@@ -70,6 +70,18 @@
         // Skylight-dependent skills actually live.
         "disabled": true
       },
+      "ixl": {
+        // The hosted IXL server on the Synology NAS
+        // (github.com/ericmasiello/ixl-nas): the seven ixl_ tools behind one
+        // shared IXL sign-in, replacing the old ixl-*-checkin skills. No
+        // local IXL or Google credentials needed: OpenCode signs in with
+        // GitHub through the server's auth proxy (/mcps → ixl).
+        "type": "remote",
+        "url": "https://ixl-nas.tail1057f2.ts.net/mcp",
+        // Off by default like skylight; only this repo's
+        // .opencode/mcp-on.json turns it on (ADR-0017).
+        "disabled": true
+      },
       "n8n": {
         "type": "local",
         "command": [

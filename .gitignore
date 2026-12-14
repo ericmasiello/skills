@@ -4,15 +4,12 @@ node_modules
 # transient playwright-cli snapshots/console logs — can capture page content
 .playwright-cli/
 
-# used by the .agents/skills/skylight-homework, ixl-weekly-checkin, and
-# ixl-daily-checkin skills
+# used by the .agents/skills/skylight-homework skill
 *.local.json
 
 # used for /address-pr-feedback skill
 .scratch
 
-# used by the .agents/skills/_ixl-shared (IXL login, shared), ixl-weekly-checkin
-# (Sheets creds), and ixl-daily-checkin (none yet) skills
 .env
 
 # used by sisyphus agent

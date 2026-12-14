@@ -1,6 +1,8 @@
 # `ixl-weekly-checkin` replaces Playwright/UI-scraping with a fetch-only IXL client
 
-**Status:** accepted
+**Status:** superseded
+
+> Superseded by [`ericmasiello/ixl-nas`](https://github.com/ericmasiello/ixl-nas): the IXL skills are gone, and the IXL client now runs in the hosted IXL MCP server on the NAS.
 
 `ixl-weekly-checkin` originally logged into IXL with Playwright, navigated the Usage Details, Score Chart, and Diagnostic pages, and scraped the rendered DOM (plus a full-page screenshot read by a multimodal model for the Diagnostic levels, since those render as chart labels with no accessible text). The skill's own `SKILL.md` carried a note that this was deliberate. An earlier attempt to script around the Score Chart's PDF export "failed outright," so reading the rendered page was judged the more reliable path.
 
