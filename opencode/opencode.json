@@ -82,6 +82,17 @@
         // .opencode/mcp-on.json turns it on (ADR-0017).
         "disabled": true
       },
+      "slskd": {
+        // The hosted slskd (Soulseek) server on the Synology NAS
+        // (github.com/ericmasiello/slskd-mcp-nas): ten slskd_ tools (search,
+        // browse a user, download, list/cancel/retry downloads, status)
+        // behind the GitHub sign-in. Sign in once via /mcps → slskd.
+        "type": "remote",
+        "url": "https://slskd.tail1057f2.ts.net/mcp",
+        // Off by default like skylight and ixl (ADR-0017); a repo turns it
+        // on through its .opencode/mcp-on.json.
+        "disabled": true
+      },
       "n8n": {
         "type": "local",
         "command": [
